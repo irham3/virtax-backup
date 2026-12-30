@@ -22,6 +22,8 @@ pub struct Machine {
     pub labels: BTreeMap<String, String>,
     #[serde(default)]
     pub tags: Vec<String>,
+    /// The worker it is on.
+    pub on: Option<String>,
     /// The phase someone last asked for.
     pub wanted: String,
     pub shape: Shape,
