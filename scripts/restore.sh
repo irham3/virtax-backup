@@ -19,7 +19,7 @@ at_the_end=$(fact at_the_end "$number")
 digest=$(fact digest "$sha256")
 fixed=$(fact fixed "$sha256")
 
-[ "$(vx disk list --json | jq -s 'flatten | length')" = 0 ] || { echo "this cluster has disks already" >&2; exit 1; }
+[ "$(vx disk list --json | jq '.disks | length')" = 0 ] || { echo "this cluster has disks already" >&2; exit 1; }
 started=$(date +%s)
 
 disk=$(vx disk create "$bytes" --name restored --json | jq -r .id)
