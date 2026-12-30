@@ -23,6 +23,8 @@ pub struct Machine {
     pub labels: BTreeMap<String, String>,
     #[serde(default)]
     pub tags: Vec<String>,
+    /// The worker it is on.
+    pub on: Option<String>,
     /// The phase someone last asked for.
     pub wanted: String,
     pub shape: Shape,
@@ -74,7 +76,9 @@ pub enum Egress {
     Rules(Vec<Rule>),
 }
 
+/// A part that this does not know could be what a rule denies, so it is refused.
 #[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct Rule {
     action: String,
     to: String,
@@ -247,7 +251,7 @@ impl Machine {
                     for known_as in names {
                         words.flag("--known-as", format!("{name}={known_as}"));
                     }
-                    for rule in egress.words() {
+                    for rule in egress.words()? {
                         words.flag("--egress", format!("{name}={rule}"));
                     }
                 }
@@ -261,12 +265,15 @@ impl Machine {
 }
 
 impl Egress {
-    fn words(&self) -> Vec<String> {
-        match self {
+    fn words(&self) -> Result<Vec<String>> {
+        Ok(match self {
             Self::All(true) => vec!["all".into()],
             Self::All(false) => vec!["none".into()],
-            Self::Rules(rules) => rules.iter().map(Rule::words).collect(),
-        }
+            Self::Rules(rules) => {
+                ensure!(!rules.is_empty(), "a net's list of egress rules is empty");
+                rules.iter().map(Rule::words).collect()
+            }
+        })
     }
 }
 

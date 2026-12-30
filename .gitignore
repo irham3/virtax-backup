@@ -4,3 +4,4 @@ target/
 /bucket/
 /facts
 /pgbench.log
+/second.log

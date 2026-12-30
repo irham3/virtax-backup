@@ -61,17 +61,18 @@ load=$!
 trap 'kill "$load" 2>/dev/null || true' EXIT
 sleep 5
 
-"$VBACKUP" backup "$repository"
+vbackup backup "$repository"
 sleep 5
 committed=$(query 'select count(*) from pgbench_history')
 written=$(last_record)
-"$VBACKUP" backup "$repository" --verify
+vbackup backup "$repository" --verify | tee second.log
+[ "$(grep -c read=changes second.log)" = 5 ] || fail "the second backup read whole disks"
 [ "$(query 'select count(*) from pgbench_history')" -gt "$committed" ] || fail "the transactions stopped"
 [ "$(last_record)" -gt "$written" ] || fail "the records stopped"
 
-"$VBACKUP" list "$repository"
-"$VBACKUP" prune "$repository" --keep 1
-"$VBACKUP" check "$repository"
+vbackup list "$repository"
+vbackup prune "$repository" --keep 1
+vbackup check "$repository"
 [ "$(vx disk list --json | jq '.disks | length')" = 5 ] || fail "the backup left disks behind"
 
 cat > "$facts" <<FACTS

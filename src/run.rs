@@ -1,6 +1,7 @@
 //! One run backs up every machine that has a tag, and can bring all of them back.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Range;
 use std::time::Instant;
 
 use anyhow::{Context, Result, ensure};
@@ -11,13 +12,22 @@ use crate::cluster::{
     Disk, Machine, Network, Words, machines_tagged, made, patiently, vx, vx_json,
 };
 use crate::helper::{Helper, copy_disk};
-use crate::repository::Repository;
+use crate::layers::{self, Worker};
+use crate::repository::{Plan, Repository};
 
 #[derive(Deserialize, Serialize)]
 struct Run {
     machines: Vec<Machine>,
     networks: Vec<Network>,
-    disks: Vec<Disk>,
+    disks: Vec<SavedDisk>,
+}
+
+#[derive(Deserialize, Serialize)]
+struct SavedDisk {
+    #[serde(flatten)]
+    disk: Disk,
+    /// Where the next backup can go on from, if this server's storage said it.
+    layer: Option<String>,
 }
 
 impl Run {
@@ -27,50 +37,38 @@ impl Run {
     }
 }
 
-/// With `verify` every disk is read a second time and compared with what was kept.
+/// A copy of a disk, and how to read what the last backup does not have of it.
+struct Copy {
+    saved: SavedDisk,
+    id: String,
+    /// The last backup of the disk and what was written since, in bytes.
+    changes: Option<(String, Vec<Range<u64>>)>,
+}
+
+/// With `verify` every disk is read as a whole and compared with what was kept.
 pub fn backup(repository: &Repository, tag: &str, verify: bool) -> Result<()> {
     let started = Instant::now();
     let name = Timestamp::now().strftime("%Y%m%dT%H%M%SZ").to_string();
     let machines = machines_tagged(tag)?;
     ensure!(!machines.is_empty(), "no machine has the tag {tag}");
+    let worker = Worker::here();
+    let last = last_backups(repository)?;
     let helper = Helper::start()?;
 
-    let mut disks = Vec::new();
     let mut copies = Vec::new();
     let mut networks = BTreeSet::new();
     for machine in &machines {
         networks.extend(machine.networks());
+        let worker = worker.as_ref().filter(|it| it.is(machine.on.as_deref()));
         for disk in machine.disks() {
-            copies.push(copy_disk(disk)?);
-            disks.push(vx_json::<Disk, _>(&["disk", "get", disk])?);
+            copies.push(copy(disk, worker, last.get(disk))?);
         }
         if let Some(why) = machine.needs_a_person() {
             eprintln!("note: a restore leaves {} to you: {why}", machine.name);
         }
     }
-
-    for (disk, copy) in disks.iter().zip(&copies) {
-        let reading = Instant::now();
-        let stored = helper.with_disk(copy, |device| {
-            let stored = helper.read(device, |output| {
-                repository.store_disk(&name, &disk.id, disk.size, output)
-            })?;
-            if verify {
-                let manifest = repository.disk(&name, &disk.id)?;
-                helper.read(device, |output| repository.verify_disk(&manifest, output))?;
-            }
-            Ok(stored)
-        })?;
-        println!(
-            "disk={} name={} bytes={} read_bytes={} new_chunks={} new_bytes={} seconds={:.1}",
-            disk.id,
-            disk.name,
-            disk.size,
-            stored.read_bytes,
-            stored.new_chunks,
-            stored.new_bytes,
-            reading.elapsed().as_secs_f32()
-        );
+    for copy in &copies {
+        store(repository, &name, &helper, copy, verify)?;
     }
     helper.remove()?;
 
@@ -81,7 +79,7 @@ pub fn backup(repository: &Repository, tag: &str, verify: bool) -> Result<()> {
     let run = Run {
         machines,
         networks,
-        disks,
+        disks: copies.into_iter().map(|copy| copy.saved).collect(),
     };
     repository.write_run(&name, &serde_json::to_vec(&run)?)?;
     println!(
@@ -91,6 +89,101 @@ pub fn backup(repository: &Repository, tag: &str, verify: bool) -> Result<()> {
         started.elapsed().as_secs_f32()
     );
     Ok(())
+}
+
+/// The newest run that has a disk, and the disk as it was then, by the disk's id.
+fn last_backups(repository: &Repository) -> Result<BTreeMap<String, (String, SavedDisk)>> {
+    let mut last = BTreeMap::new();
+    for name in repository.runs()? {
+        for saved in Run::read(repository, &name)?.disks {
+            last.insert(saved.disk.id.clone(), (name.clone(), saved));
+        }
+    }
+    Ok(last)
+}
+
+fn copy(disk: &str, worker: Option<&Worker>, last: Option<&(String, SavedDisk)>) -> Result<Copy> {
+    let before = worker.and_then(Worker::links);
+    let id = copy_disk(disk)?;
+    vx(&["disk", "wait", &id])?;
+    let after = worker.and_then(Worker::links);
+    let disk: Disk = vx_json(&["disk", "get", &id]).and_then(|copy: Disk| {
+        let disk: Disk = vx_json(&["disk", "get", disk])?;
+        ensure!(disk.size == copy.size, "{} grew just now", disk.id);
+        Ok(disk)
+    })?;
+
+    let last = last.filter(|(_, last)| last.disk.size == disk.size);
+    let base = last.and_then(|(_, last)| last.layer.as_deref());
+    let frozen = match (before, after) {
+        (Some(before), Some(after)) => layers::frozen(&before, &after, base),
+        _ => layers::Frozen::default(),
+    };
+    Ok(Copy {
+        saved: SavedDisk {
+            disk,
+            layer: frozen.base,
+        },
+        id,
+        // virtax may give a layer up once a newer one is above it, so this does not wait.
+        changes: last
+            .map(|(run, _)| run.clone())
+            .zip(frozen.since.and_then(|layers| worker?.written(&layers))),
+    })
+}
+
+fn store(
+    repository: &Repository,
+    run: &str,
+    helper: &Helper,
+    copy: &Copy,
+    verify: bool,
+) -> Result<()> {
+    let started = Instant::now();
+    let disk = &copy.saved.disk;
+    let (plan, how) = match &copy.changes {
+        Some((last, written)) => {
+            let was = repository.disk(last, &disk.id)?;
+            (Plan::changed(was, written.clone())?, "changes")
+        }
+        None => (Plan::whole(disk.size)?, "whole"),
+    };
+    let stored = helper.with_disk(&copy.id, |device| {
+        let reads: Vec<Range<u64>> = plan.reads().collect();
+        let stored = helper.read(device, reads.into_iter(), |output| {
+            repository.store_disk(run, &disk.id, plan, output)
+        })?;
+        if verify {
+            read_back(repository, run, &disk.id, helper, device)?;
+        }
+        Ok(stored)
+    })?;
+    println!(
+        "disk={} name={} bytes={} read={how} read_bytes={} new_chunks={} new_bytes={} seconds={:.1}",
+        disk.id,
+        disk.name,
+        disk.size,
+        stored.read_bytes,
+        stored.new_chunks,
+        stored.new_bytes,
+        started.elapsed().as_secs_f32()
+    );
+    Ok(())
+}
+
+/// Reads the whole device and fails unless it is what the run has of the disk.
+fn read_back(
+    repository: &Repository,
+    run: &str,
+    disk: &str,
+    helper: &Helper,
+    device: &str,
+) -> Result<()> {
+    let manifest = repository.disk(run, disk)?;
+    let whole = std::iter::once(0..manifest.size);
+    helper.read(device, whole, |output| {
+        repository.verify_disk(&manifest, output)
+    })
 }
 
 /// With `verify` every disk is read back and compared before a machine starts on it.
@@ -123,7 +216,7 @@ pub fn restore(repository: &Repository, name: Option<&str>, verify: bool) -> Res
     }
 
     let helper = Helper::start()?;
-    for disk in &run.disks {
+    for SavedDisk { disk, .. } in &run.disks {
         let writing = Instant::now();
         let manifest = repository.disk(name, &disk.id)?;
         let mut words = Words(vec![
@@ -139,7 +232,7 @@ pub fn restore(repository: &Repository, name: Option<&str>, verify: bool) -> Res
             repository.load_disk(&manifest, |offset, data| writer.write(offset, data))?;
             writer.end()?;
             if verify {
-                helper.read(device, |output| repository.verify_disk(&manifest, output))?;
+                read_back(repository, name, &disk.id, &helper, device)?;
             }
             Ok(())
         })?;
@@ -217,7 +310,7 @@ fn disks_of(repository: &Repository, runs: &[String]) -> Result<Vec<(String, Str
     let mut disks = Vec::new();
     for name in runs {
         let run = Run::read(repository, name)?;
-        disks.extend(run.disks.into_iter().map(|disk| (name.clone(), disk.id)));
+        disks.extend(run.disks.into_iter().map(|it| (name.clone(), it.disk.id)));
     }
     Ok(disks)
 }

@@ -1,5 +1,6 @@
 use std::collections::HashSet;
 use std::io::Read;
+use std::ops::Range;
 use std::thread;
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
@@ -99,12 +100,56 @@ impl Manifest {
     }
 
     fn length_at(&self, offset: u64) -> usize {
-        length_at(self.size, offset)
+        usize::try_from(self.size - offset).map_or(CHUNK_SIZE, |left| left.min(CHUNK_SIZE))
     }
 }
 
-fn length_at(size: u64, offset: u64) -> usize {
-    usize::try_from(size - offset).map_or(CHUNK_SIZE, |left| left.min(CHUNK_SIZE))
+/// What a backup reads of a disk, and what it knows of the rest.
+pub struct Plan {
+    disk_is: Manifest,
+    /// The places of the chunks to read, in order and without overlaps.
+    reads: Vec<Range<usize>>,
+}
+
+impl Plan {
+    pub fn whole(size: u64) -> Result<Self> {
+        let chunks = usize::try_from(size.div_ceil(CHUNK_SIZE as u64))?;
+        let disk_is = Manifest {
+            size,
+            ids: vec![ZEROS; chunks],
+        };
+        let whole = 0..chunks;
+        Ok(Self {
+            disk_is,
+            reads: vec![whole],
+        })
+    }
+
+    /// Reads the chunks that have any of the `written` bytes. The rest is as it was.
+    pub fn changed(was: Manifest, mut written: Vec<Range<u64>>) -> Result<Self> {
+        written.sort_by_key(|range| range.start);
+        let mut reads: Vec<Range<usize>> = Vec::new();
+        for range in written {
+            ensure!(range.end <= was.size, "a write past the end of the disk");
+            let start = usize::try_from(range.start / CHUNK_SIZE as u64)?;
+            let end = usize::try_from(range.end.div_ceil(CHUNK_SIZE as u64))?;
+            match reads.last_mut() {
+                Some(last) if start <= last.end => last.end = last.end.max(end),
+                _ => reads.push(start..end),
+            }
+        }
+        Ok(Self {
+            disk_is: was,
+            reads,
+        })
+    }
+
+    /// The bytes of the disk to read, in order.
+    pub fn reads(&self) -> impl Iterator<Item = Range<u64>> {
+        let size = self.disk_is.size;
+        let at = move |chunk: usize| size.min((chunk * CHUNK_SIZE) as u64);
+        self.reads.iter().map(move |it| at(it.start)..at(it.end))
+    }
 }
 
 #[derive(Debug, Default, PartialEq)]
@@ -124,33 +169,34 @@ impl Repository {
         Self { storage, keys }
     }
 
-    /// Keeps the disk of exactly `size` bytes that `input` reads. No run has it yet.
+    /// Keeps the disk whose chunks `input` reads as the plan says, one after another.
+    /// No run has it yet.
     pub fn store_disk(
         &self,
         run: &str,
         disk: &str,
-        size: u64,
+        plan: Plan,
         input: &mut impl Read,
     ) -> Result<Stored> {
+        let Plan { mut disk_is, reads } = plan;
         let mut kept: HashSet<String> = self.storage.list("chunks/")?.into_iter().collect();
         let mut stored = Stored::default();
-        let mut manifest = Manifest {
-            size,
-            ids: Vec::new(),
-        };
-        while stored.read_bytes < size {
+        let mut places = reads.into_iter().flatten().peekable();
+        while places.peek().is_some() {
             let mut new = Vec::with_capacity(AT_ONCE);
-            while stored.read_bytes < size && new.len() < AT_ONCE {
-                let mut chunk = vec![0; length_at(size, stored.read_bytes)];
+            while new.len() < AT_ONCE
+                && let Some(place) = places.next()
+            {
+                let mut chunk = vec![0; disk_is.length_at((place * CHUNK_SIZE) as u64)];
                 input
                     .read_exact(&mut chunk)
-                    .with_context(|| format!("the disk ended after {}", stored.read_bytes))?;
+                    .with_context(|| format!("the disk ended before its chunk {place}"))?;
                 stored.read_bytes += chunk.len() as u64;
                 let id = self.id_of(&chunk);
                 if id != ZEROS && kept.insert(chunk_key(&id)) {
                     new.push((id, chunk));
                 }
-                manifest.ids.push(id);
+                disk_is.ids[place] = id;
             }
             stored.new_chunks += new.len() as u64;
             stored.new_bytes += at_once(&new, |(id, chunk)| self.write_chunk(id, chunk))?
@@ -159,9 +205,9 @@ impl Repository {
         }
         ensure!(
             input.read(&mut [0])? == 0,
-            "the disk is larger than {size} bytes"
+            "the disk is larger than it says"
         );
-        self.write_sealed(&disk_key(run, disk)?, &manifest.encode())?;
+        self.write_sealed(&disk_key(run, disk)?, &disk_is.encode())?;
         Ok(stored)
     }
 
@@ -401,7 +447,8 @@ mod tests {
     }
 
     fn store(repository: &Repository, run: &str, disk: &[u8]) -> Stored {
-        let stored = repository.store_disk(run, "dsk", disk.len() as u64, &mut &*disk);
+        let plan = Plan::whole(disk.len() as u64).unwrap();
+        let stored = repository.store_disk(run, "dsk", plan, &mut &*disk);
         repository.write_run(run, b"about").unwrap();
         stored.unwrap()
     }
@@ -437,12 +484,50 @@ mod tests {
     }
 
     #[test]
+    fn a_plan_reads_only_the_chunks_that_were_written() {
+        let scratch = Scratch::new("plan");
+        let repository = scratch.repository("ab");
+        let mut disk = disk();
+        store(&repository, "1", &disk);
+        // A discard, a write over two chunks and one in the short last chunk.
+        let chunk = CHUNK_SIZE as u64;
+        let last = disk.len() - 1;
+        disk[CHUNK_SIZE] = 0;
+        disk[3 * CHUNK_SIZE - 1] = 5;
+        disk[3 * CHUNK_SIZE] = 6;
+        disk[last] = 7;
+        let written = vec![
+            5 * chunk..5 * chunk + 512,
+            chunk..chunk + 512,
+            3 * chunk - 512..3 * chunk + 512,
+        ];
+        let plan = Plan::changed(repository.disk("1", "dsk").unwrap(), written).unwrap();
+        let reads: Vec<Range<u64>> = plan.reads().collect();
+        assert_eq!(reads, [chunk..4 * chunk, 5 * chunk..5 * chunk + 512]);
+
+        let read: Vec<u8> = reads
+            .iter()
+            .flat_map(|it| {
+                &disk[usize::try_from(it.start).unwrap()..usize::try_from(it.end).unwrap()]
+            })
+            .copied()
+            .collect();
+        let stored = repository.store_disk("2", "dsk", plan, &mut read.as_slice());
+        assert_eq!(stored.unwrap().read_bytes, 3 * chunk + 512);
+        assert!(load(&repository, "2").unwrap() == disk);
+
+        let past_the_end = vec![0..512, 5 * chunk..6 * chunk];
+        assert!(Plan::changed(repository.disk("1", "dsk").unwrap(), past_the_end).is_err());
+    }
+
+    #[test]
     fn a_disk_of_another_size_is_not_kept() {
         let scratch = Scratch::new("size");
         let repository = scratch.repository("ab");
         let disk = disk();
         for size in [disk.len() as u64 + 1, disk.len() as u64 - 1] {
-            let stored = repository.store_disk("1", "dsk", size, &mut disk.as_slice());
+            let stored = Plan::whole(size)
+                .and_then(|plan| repository.store_disk("1", "dsk", plan, &mut disk.as_slice()));
             assert!(stored.is_err());
             assert!(repository.disk("1", "dsk").is_err());
         }

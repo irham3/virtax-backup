@@ -17,7 +17,7 @@ committed=$(fact committed "$NUMBER")
 written=$(fact written "$NUMBER")
 
 [ "$(vx machine list --json | jq '.machines | length')" = 0 ] || fail "this cluster has machines already"
-"$VBACKUP" restore "$repository" --verify
+vbackup restore "$repository" --verify
 web=$(machine_named web) records=$(machine_named records) postgres=$(machine_named postgres)
 vx machine list
 [ "$(vx disk list --json | jq '.disks | length')" = 5 ] || fail "there are other disks than before"

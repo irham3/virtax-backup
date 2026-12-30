@@ -5,9 +5,11 @@ set -euo pipefail
 # shellcheck source=/dev/null
 source .virtax/env
 
-VBACKUP=target/release/vbackup
 NUMBER='[0-9]{1,15}'
 TOKEN='[0-9a-f]{32}'
+
+# The worker's storage tells only root what changed on a disk.
+vbackup() { sudo --preserve-env env "PATH=$PATH" target/release/vbackup "$@"; }
 
 fail() { echo "FAILED: $*" >&2; exit 1; }
 

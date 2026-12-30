@@ -2,9 +2,11 @@
 
 use std::io::{BufWriter, Write};
 use std::mem;
+use std::ops::Range;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::thread;
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, anyhow, ensure};
 
 use crate::cluster::{Words, disks_tagged, machines_tagged, made, patiently, vx};
 
@@ -26,6 +28,13 @@ for try in 1 2 3 4 5 6 7 8 9 10; do
 done
 echo "no block $1 in the machine" >&2
 exit 1"#;
+
+const READ_BLOCK: u64 = 256 * 1024;
+/// Reads pairs of an offset and a count of 256 KiB blocks, and writes what the disk has there.
+const READ_DISK: &str = r#"
+while read -r at count; do
+  dd if="$1" bs=262144 count="$count" skip="$at" iflag=skip_bytes,fullblock 2>/dev/null || exit
+done"#;
 
 /// Reads pairs of an offset and a length, each followed by so many bytes for that place.
 /// A new disk is not empty, since it has a file system, so what it has goes first.
@@ -78,17 +87,36 @@ impl Helper {
         Ok(result)
     }
 
-    /// Gives `work` all bytes of the device. They are only good if the command ends well too.
+    /// Gives `work` the bytes of the device at `places`, one after another.
+    /// They are only good if the command ends well too.
     pub fn read<T>(
         &self,
         device: &str,
+        places: impl Iterator<Item = Range<u64>>,
         work: impl FnOnce(&mut ChildStdout) -> Result<T>,
     ) -> Result<T> {
-        let words = ["machine", "exec", &self.id, "--", "cat", device];
-        let mut running = Running::start(&words, Stdio::null(), Stdio::piped())?;
+        let asked: String = places
+            .map(|it| {
+                format!(
+                    "{} {}\n",
+                    it.start,
+                    (it.end - it.start).div_ceil(READ_BLOCK)
+                )
+            })
+            .collect();
+        let words = [
+            "machine", "exec", &self.id, "--input", "--", "sh", "-c", READ_DISK, "sh", device,
+        ];
+        let mut running = Running::start(&words, Stdio::piped(), Stdio::piped())?;
+        let mut input = running.0.stdin.take().context("vx has no input")?;
         let mut output = running.0.stdout.take().context("vx has no output")?;
+        // A long list does not fit in the pipe before the first answer has to be read.
+        let asking = thread::spawn(move || input.write_all(asked.as_bytes()));
         let result = work(&mut output)?;
         running.end()?;
+        asking
+            .join()
+            .map_err(|_| anyhow!("the list was not sent"))??;
         Ok(result)
     }
 
