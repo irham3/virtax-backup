@@ -1,0 +1,10 @@
+[Unit]
+Description=Back up the virtax machines with a tag
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+EnvironmentFile=/etc/vbackup.env
+ExecStart=/usr/local/bin/vbackup backup ${VBACKUP_REPOSITORY}
+ExecStart=/usr/local/bin/vbackup prune ${VBACKUP_REPOSITORY} --keep ${VBACKUP_KEEP}
