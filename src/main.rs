@@ -1,4 +1,5 @@
 mod repository;
+mod storage;
 
 use std::env;
 use std::io::{self, BufWriter, Write};
@@ -10,7 +11,11 @@ const USAGE: &str = "usage:
   vbackup store REPOSITORY SNAPSHOT SIZE   read a disk of SIZE bytes from standard input
   vbackup load REPOSITORY SNAPSHOT         write a disk to standard output
 
-VBACKUP_KEY holds the repository's key: 32 bytes as 64 hexadecimal digits.";
+REPOSITORY is a folder, or s3://BUCKET[/PREFIX] on any S3-compatible service.
+
+VBACKUP_KEY holds the repository's key: 32 bytes as 64 hexadecimal digits.
+A bucket also needs AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY, and takes
+AWS_REGION and AWS_ENDPOINT_URL.";
 
 fn main() -> Result<()> {
     let args: Vec<String> = env::args().skip(1).collect();
@@ -34,7 +39,10 @@ fn main() -> Result<()> {
     Ok(())
 }
 
-fn open(path: &str) -> Result<Repository> {
+fn open(location: &str) -> Result<Repository> {
     let key = env::var("VBACKUP_KEY").context("VBACKUP_KEY is not set")?;
-    Ok(Repository::new(path, Keys::from_hex(&key)?))
+    Ok(Repository::new(
+        storage::open(location)?,
+        Keys::from_hex(&key)?,
+    ))
 }

@@ -36,4 +36,3 @@ written=$written
 at_the_end=$at_the_end
 FACTS
 cat "$facts"
-du -sh "$repository"

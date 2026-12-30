@@ -1,12 +1,16 @@
-use std::fs::{self, File};
+use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
-use std::path::{Path, PathBuf};
+use std::thread;
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
 
+use crate::storage::Storage;
+
 const CHUNK_SIZE: usize = 256 * 1024;
+/// So many chunks are sealed and sent, or fetched and opened, at the same time.
+const AT_ONCE: usize = 16;
 const NONCE_SIZE: usize = 24;
 const ID_SIZE: usize = 32;
 const SIZE_FIELD: usize = 8;
@@ -72,57 +76,60 @@ pub struct Stored {
 }
 
 pub struct Repository {
-    root: PathBuf,
+    storage: Box<dyn Storage>,
     keys: Keys,
 }
 
 impl Repository {
-    pub fn new(root: impl Into<PathBuf>, keys: Keys) -> Self {
-        Self {
-            root: root.into(),
-            keys,
-        }
+    pub fn new(storage: Box<dyn Storage>, keys: Keys) -> Self {
+        Self { storage, keys }
     }
 
     /// Reads exactly `size` bytes. The snapshot appears only after all of its chunks are kept.
     pub fn store(&self, name: &str, size: u64, input: &mut impl Read) -> Result<Stored> {
-        let snapshot = self.snapshot_path(name)?;
-        ensure!(!snapshot.exists(), "the snapshot {name} exists already");
+        let key = snapshot_key(name)?;
+        ensure!(
+            !self.storage.list("snapshots/")?.contains(&key),
+            "the snapshot {name} exists already"
+        );
+        let mut kept: HashSet<String> = self.storage.list("chunks/")?.into_iter().collect();
 
         let mut stored = Stored::default();
         let mut manifest = size.to_le_bytes().to_vec();
-        let mut buffer = vec![0; CHUNK_SIZE];
         let mut left = size;
         while left > 0 {
-            let length = usize::try_from(left).map_or(CHUNK_SIZE, |left| left.min(CHUNK_SIZE));
-            let chunk = &mut buffer[..length];
-            input
-                .read_exact(chunk)
-                .with_context(|| format!("the disk ended {left} bytes early"))?;
-            let id = self.keys.id(chunk);
-            if let Some(bytes) = self.keep_chunk(&id, chunk)? {
-                stored.new_chunks += 1;
-                stored.new_bytes += bytes;
+            let mut new = Vec::with_capacity(AT_ONCE);
+            while left > 0 && new.len() < AT_ONCE {
+                let length = usize::try_from(left).map_or(CHUNK_SIZE, |left| left.min(CHUNK_SIZE));
+                let mut chunk = vec![0; length];
+                input
+                    .read_exact(&mut chunk)
+                    .with_context(|| format!("the disk ended {left} bytes early"))?;
+                let id = self.keys.id(&chunk);
+                if kept.insert(chunk_key(&id)) {
+                    new.push((id, chunk));
+                }
+                manifest.extend_from_slice(&id);
+                stored.chunks += 1;
+                left -= length as u64;
             }
-            manifest.extend_from_slice(&id);
-            stored.chunks += 1;
-            left -= length as u64;
+            stored.new_chunks += new.len() as u64;
+            stored.new_bytes += at_once(&new, |(id, chunk)| self.write_chunk(id, chunk))?
+                .iter()
+                .sum::<u64>();
         }
         ensure!(
             input.read(&mut [0])? == 0,
             "the disk is larger than {size} bytes"
         );
 
-        write_whole(
-            &snapshot,
-            &self.keys.seal(&snapshot_label(name), &manifest)?,
-        )?;
+        let sealed = self.keys.seal(&snapshot_label(name), &manifest)?;
+        self.storage.write(&key, &sealed)?;
         Ok(stored)
     }
 
     pub fn load(&self, name: &str, output: &mut impl Write) -> Result<()> {
-        let sealed = fs::read(self.snapshot_path(name)?)
-            .with_context(|| format!("cannot read the snapshot {name}"))?;
+        let sealed = self.storage.read(&snapshot_key(name)?)?;
         let manifest = self
             .keys
             .open(&snapshot_label(name), &sealed)
@@ -134,16 +141,19 @@ impl Repository {
         ensure!(rest.is_empty(), "the snapshot is cut short");
 
         let mut written = 0;
-        // The disk's empty space is one chunk repeated, so the last one read is worth keeping.
-        let mut last: Option<(&ChunkId, Vec<u8>)> = None;
-        for id in ids {
-            let chunk = match last.take() {
-                Some((kept, chunk)) if kept == id => chunk,
-                _ => self.read_chunk(id)?,
-            };
-            output.write_all(&chunk)?;
-            written += chunk.len() as u64;
-            last = Some((id, chunk));
+        // The disk's empty space is one chunk repeated, so the last ones read are worth keeping.
+        let mut last: HashMap<&ChunkId, Vec<u8>> = HashMap::new();
+        for ids in ids.chunks(AT_ONCE) {
+            last.retain(|id, _| ids.contains(id));
+            let wanted: HashSet<&ChunkId> =
+                ids.iter().filter(|id| !last.contains_key(id)).collect();
+            let wanted: Vec<&ChunkId> = wanted.into_iter().collect();
+            let read = at_once(&wanted, |id| self.read_chunk(id))?;
+            last.extend(wanted.into_iter().zip(read));
+            for id in ids {
+                output.write_all(&last[id])?;
+                written += last[id].len() as u64;
+            }
         }
         ensure!(
             written == u64::from_le_bytes(*size),
@@ -152,21 +162,15 @@ impl Repository {
         Ok(())
     }
 
-    /// Returns the bytes written, or `None` when the repository holds the chunk already.
-    fn keep_chunk(&self, id: &ChunkId, chunk: &[u8]) -> Result<Option<u64>> {
-        let path = self.chunk_path(id);
-        if path.exists() {
-            return Ok(None);
-        }
+    fn write_chunk(&self, id: &ChunkId, chunk: &[u8]) -> Result<u64> {
         let sealed = self.keys.seal(id, &zstd::bulk::compress(chunk, 3)?)?;
-        write_whole(&path, &sealed)?;
-        Ok(Some(sealed.len() as u64))
+        self.storage.write(&chunk_key(id), &sealed)?;
+        Ok(sealed.len() as u64)
     }
 
     fn read_chunk(&self, id: &ChunkId) -> Result<Vec<u8>> {
         let name = hex::encode(id);
-        let sealed =
-            fs::read(self.chunk_path(id)).with_context(|| format!("cannot read chunk {name}"))?;
+        let sealed = self.storage.read(&chunk_key(id))?;
         let packed = self
             .keys
             .open(id, &sealed)
@@ -175,43 +179,52 @@ impl Repository {
         ensure!(self.keys.id(&chunk) == *id, "chunk {name} holds other data");
         Ok(chunk)
     }
+}
 
-    fn chunk_path(&self, id: &ChunkId) -> PathBuf {
-        let name = hex::encode(id);
-        self.root.join("chunks").join(&name[..2]).join(name)
-    }
+fn chunk_key(id: &ChunkId) -> String {
+    let name = hex::encode(id);
+    format!("chunks/{}/{name}", &name[..2])
+}
 
-    fn snapshot_path(&self, name: &str) -> Result<PathBuf> {
-        let allowed = |c: char| c.is_ascii_alphanumeric() || "-_".contains(c);
-        if name.is_empty() || !name.chars().all(allowed) {
-            bail!("a snapshot's name has only letters, digits, - and _");
-        }
-        Ok(self.root.join("snapshots").join(name))
+fn snapshot_key(name: &str) -> Result<String> {
+    let allowed = |c: char| c.is_ascii_alphanumeric() || "-_".contains(c);
+    if name.is_empty() || !name.chars().all(allowed) {
+        bail!("a snapshot's name has only letters, digits, - and _");
     }
+    Ok(format!("snapshots/{name}"))
+}
+
+/// Does `work` on every item, each in a thread of its own, and answers in the items' order.
+fn at_once<T: Sync, R: Send>(items: &[T], work: impl Fn(&T) -> Result<R> + Sync) -> Result<Vec<R>> {
+    let work = &work;
+    thread::scope(|scope| {
+        let threads: Vec<_> = items
+            .iter()
+            .map(|item| scope.spawn(move || work(item)))
+            .collect();
+        threads
+            .into_iter()
+            .map(|thread| {
+                thread
+                    .join()
+                    .unwrap_or_else(|_| bail!("a thread of the backup panicked"))
+            })
+            .collect()
+    })
 }
 
 fn snapshot_label(name: &str) -> Vec<u8> {
     format!("snapshot {name}").into_bytes()
 }
 
-/// A crash leaves the old state or the whole file, never a part of it.
-fn write_whole(path: &Path, bytes: &[u8]) -> Result<()> {
-    let folder = path.parent().context("the path has no folder")?;
-    fs::create_dir_all(folder)?;
-    let partial = path.with_extension("partial");
-    let mut file = File::create(&partial)?;
-    file.write_all(bytes)?;
-    file.sync_all()?;
-    fs::rename(&partial, path)?;
-    File::open(folder)?.sync_all()?;
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
+    use std::fs;
     use std::io::ErrorKind;
+    use std::path::PathBuf;
 
     use super::*;
+    use crate::storage::Folder;
 
     struct Scratch(PathBuf);
 
@@ -225,7 +238,10 @@ mod tests {
         }
 
         fn repository(&self, key: &str) -> Repository {
-            Repository::new(&self.0, Keys::from_hex(&key.repeat(32)).unwrap())
+            Repository::new(
+                Box::new(Folder(self.0.clone())),
+                Keys::from_hex(&key.repeat(32)).unwrap(),
+            )
         }
     }
 
@@ -292,8 +308,9 @@ mod tests {
                 .is_err()
         );
 
-        let empty = repository.chunk_path(&repository.keys.id(&disk[..CHUNK_SIZE]));
-        let filled = repository.chunk_path(&repository.keys.id(&disk[CHUNK_SIZE..2 * CHUNK_SIZE]));
+        let path = |chunk| scratch.0.join(chunk_key(&repository.keys.id(chunk)));
+        let empty = path(&disk[..CHUNK_SIZE]);
+        let filled = path(&disk[CHUNK_SIZE..2 * CHUNK_SIZE]);
         fs::copy(empty, filled).unwrap();
         assert!(repository.load("one", &mut Vec::new()).is_err());
     }
