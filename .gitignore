@@ -1,7 +1,6 @@
 graphify-out/
 target/
 .virtax/
-/repository/
+/bucket/
 /facts
-/records
 /pgbench.log
