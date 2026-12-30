@@ -15,9 +15,8 @@ use std::io::ErrorKind;
 use std::ops::Range;
 use std::os::unix::fs::FileExt;
 use std::path::PathBuf;
-use std::process::Command;
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use serde::Deserialize;
 
@@ -30,8 +29,6 @@ const EXTENT: usize = 24;
 const MAP: u8 = 2;
 /// The maps are in the pool a few milliseconds after a copy.
 const TRIES: u32 = 20;
-/// What the storage server logs when a copy finds nothing to freeze.
-const NOT_WRITTEN: &str = "live layer was not written since it was made";
 const PAUSE: Duration = Duration::from_millis(250);
 
 #[derive(Deserialize)]
@@ -96,25 +93,6 @@ impl Worker {
         Some(links)
     }
 
-    /// The top layer of the disk, if a copy made after `since` left it as it was because nobody
-    /// had written to it. Only the storage server's log says so.
-    pub fn not_written(&self, disk: &str, since: SystemTime) -> Option<String> {
-        let since = since.duration_since(UNIX_EPOCH).ok()?.as_secs();
-        for _ in 0..TRIES {
-            let log = Command::new("journalctl")
-                .args(["--unit", "virtax-storage", "--output", "cat", "--quiet"])
-                .arg(format!("--since=@{since}"))
-                .output()
-                .ok()?;
-            let log = String::from_utf8_lossy(&log.stdout);
-            if let Some(top) = log.lines().rev().find_map(|line| top_in(line, disk)) {
-                return Some(top);
-            }
-            thread::sleep(PAUSE);
-        }
-        None
-    }
-
     /// All places that the layers have data for or discarded, in bytes of the disk.
     pub fn written(&self, layers: &[String]) -> Option<Vec<Range<u64>>> {
         for _ in 0..TRIES {
@@ -176,43 +154,6 @@ pub fn frozen(before: &Links, after: &Links, last: Option<&str>) -> Frozen {
         },
         _ => Frozen::default(),
     }
-}
-
-/// As [`frozen`], for a copy that left the disk's `top` layer as it was.
-pub fn unchanged(links: &Links, top: &str, last: Option<&str>) -> Frozen {
-    let below = links.iter().find(|(_, above)| *above == top);
-    let since = last.and_then(|last| {
-        let mut layers = above(links, last);
-        (layers.pop() == Some(top)).then(|| layers.into_iter().map(str::to_owned).collect())
-    });
-    Frozen {
-        base: below.map(|(below, _)| below.clone()),
-        since,
-    }
-}
-
-/// The top layer that a line of the log names, if the line says that the disk was not written.
-fn top_in(line: &str, disk: &str) -> Option<String> {
-    if !line.contains(NOT_WRITTEN) {
-        return None;
-    }
-    // Colors begin with an escape and end with an m.
-    let plain: String = line
-        .split('\u{1b}')
-        .enumerate()
-        .map(|(at, part)| match part.split_once('m') {
-            Some((_, text)) if at > 0 => text,
-            _ => part,
-        })
-        .collect();
-    let field = |name: &str| {
-        plain
-            .split_whitespace()
-            .find_map(|word| word.strip_prefix(name)?.strip_prefix('='))
-    };
-    (field("volume")? == disk)
-        .then(|| field("live"))?
-        .map(str::to_owned)
 }
 
 /// The layers above `layer`, the lowest first. A layer is above one other at most, so this ends
@@ -335,28 +276,6 @@ mod tests {
         // Two disks were copied at once, and neither can be told from the other.
         let after = links(&[("a", "b"), ("m", "n"), ("x", "y")]);
         assert_eq!(frozen(&left, &after, None), found(None, None));
-    }
-
-    #[test]
-    fn a_disk_that_nobody_wrote_to_goes_on_in_its_top_layer() {
-        assert_eq!(
-            unchanged(&links(&[("a", "b")]), "b", Some("a")),
-            found(Some("a"), Some(&[]))
-        );
-        let links = links(&[("a", "b"), ("b", "c")]);
-        // It was written before someone else's copy, and not after.
-        assert_eq!(
-            unchanged(&links, "c", Some("a")),
-            found(Some("b"), Some(&["b"]))
-        );
-        // The disk is not in the stack of its last backup any more.
-        assert_eq!(unchanged(&links, "z", Some("a")), found(None, None));
-
-        let line = "INFO a volume's live layer was not written since it was made: it is not \
-                    frozen \u{1b}[3mvolume\u{1b}[0m\u{1b}[2m=\u{1b}[0mdsk_1 live=lyr_2";
-        assert_eq!(top_in(line, "dsk_1").as_deref(), Some("lyr_2"));
-        assert_eq!(top_in(line, "dsk_2"), None);
-        assert_eq!(top_in("frozen volume=dsk_1 live=lyr_2", "dsk_1"), None);
     }
 
     #[test]
