@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
-use std::time::Instant;
+use std::time::{Instant, SystemTime};
 
 use anyhow::{Context, Result, ensure};
 use jiff::Timestamp;
@@ -104,6 +104,7 @@ fn last_backups(repository: &Repository) -> Result<BTreeMap<String, (String, Sav
 
 fn copy(disk: &str, worker: Option<&Worker>, last: Option<&(String, SavedDisk)>) -> Result<Copy> {
     let before = worker.and_then(Worker::links);
+    let started = SystemTime::now();
     let id = copy_disk(disk)?;
     vx(&["disk", "wait", &id])?;
     let after = worker.and_then(Worker::links);
@@ -116,6 +117,10 @@ fn copy(disk: &str, worker: Option<&Worker>, last: Option<&(String, SavedDisk)>)
     let last = last.filter(|(_, last)| last.disk.size == disk.size);
     let base = last.and_then(|(_, last)| last.layer.as_deref());
     let frozen = match (before, after) {
+        (Some(before), Some(after)) if before == after => worker
+            .and_then(|worker| worker.not_written(&disk.id, started))
+            .map(|top| layers::unchanged(&after, &top, base))
+            .unwrap_or_default(),
         (Some(before), Some(after)) => layers::frozen(&before, &after, base),
         _ => layers::Frozen::default(),
     };

@@ -66,7 +66,10 @@ sleep 5
 committed=$(query 'select count(*) from pgbench_history')
 written=$(last_record)
 vbackup backup "$repository" --verify | tee second.log
-[ "$(grep -c read=changes second.log)" = 5 ] || fail "the second backup read whole disks"
+[ "$(grep -c read=changes second.log)" = 5 ] || {
+  sudo journalctl --unit virtax-storage --output cat --no-pager | grep 'not written' | tail -5
+  fail "the second backup read whole disks"
+}
 [ "$(query 'select count(*) from pgbench_history')" -gt "$committed" ] || fail "the transactions stopped"
 [ "$(last_record)" -gt "$written" ] || fail "the records stopped"
 
