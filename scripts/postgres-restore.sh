@@ -14,7 +14,8 @@ started=$(date +%s)
 restore_disk second
 retry start_postgres restored "${disk:?}"
 seconds=$(($(date +%s) - started))
-vx machine logs "$server" | grep -E 'not properly shut down|redo (starts|done)|ready to accept'
+# PostgreSQL writes its log to standard error, and vx passes it on there.
+vx machine logs "$server" 2>&1 | grep -E 'not properly shut down|redo (starts|done)|ready to accept'
 
 restored=$(query 'select count(*) from pgbench_history')
 [ "$restored" -ge "$written" ] || { echo "$written transactions were committed, and only $restored came back" >&2; exit 1; }
