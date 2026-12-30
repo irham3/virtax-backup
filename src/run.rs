@@ -100,7 +100,10 @@ pub fn restore(repository: &Repository, name: Option<&str>, verify: bool) -> Res
     let name = name
         .or(newest.as_deref())
         .context("the repository has no run")?;
-    let run = Run::read(repository, name)?;
+    let mut run = Run::read(repository, name)?;
+    for machine in &mut run.machines {
+        machine.drop_refused_addresses(&run.networks);
+    }
     println!("run={name}");
 
     let mut ids = BTreeMap::new();
