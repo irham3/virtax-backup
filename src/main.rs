@@ -6,6 +6,7 @@ mod storage;
 
 use std::env;
 use std::fs::File;
+use std::path::Path;
 
 use anyhow::{Context, Result, bail};
 use repository::{Keys, Repository};
@@ -64,7 +65,8 @@ fn open(location: &str) -> Result<Repository> {
 
 /// The lock goes with the file it returns.
 fn alone() -> Result<File> {
-    let path = env::temp_dir().join("vbackup.lock");
+    let folder = env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| "/run".to_owned());
+    let path = Path::new(&folder).join("vbackup.lock");
     let lock = File::options()
         .create(true)
         .append(true)
