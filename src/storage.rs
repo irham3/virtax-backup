@@ -22,6 +22,7 @@ const MAX_BODY: u64 = 1 << 30;
 pub trait Storage: Sync {
     fn read(&self, key: &str) -> Result<Vec<u8>>;
     fn write(&self, key: &str, bytes: &[u8]) -> Result<()>;
+    fn delete(&self, key: &str) -> Result<()>;
     /// The keys below `folder`, a key that ends in `/`.
     fn list(&self, folder: &str) -> Result<Vec<String>>;
 }
@@ -52,6 +53,10 @@ impl Storage for Folder {
         fs::rename(&partial, &path)?;
         File::open(folder)?.sync_all()?;
         Ok(())
+    }
+
+    fn delete(&self, key: &str) -> Result<()> {
+        fs::remove_file(self.0.join(key)).with_context(|| format!("cannot delete {key}"))
     }
 
     fn list(&self, folder: &str) -> Result<Vec<String>> {
@@ -143,6 +148,15 @@ impl Storage for S3 {
         let url = action.sign(SIGNATURE_LIFETIME);
         with_retries(|| self.agent.put(url.as_str()).send(bytes))
             .with_context(|| format!("cannot write {key}"))?;
+        Ok(())
+    }
+
+    fn delete(&self, key: &str) -> Result<()> {
+        let object = self.object(key);
+        let action = self.bucket.delete_object(Some(&self.credentials), &object);
+        let url = action.sign(SIGNATURE_LIFETIME);
+        with_retries(|| self.agent.delete(url.as_str()).call())
+            .with_context(|| format!("cannot delete {key}"))?;
         Ok(())
     }
 
