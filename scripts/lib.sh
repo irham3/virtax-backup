@@ -1,8 +1,10 @@
 # Shared by backup.sh and restore.sh. Needs virtax-up.sh to have run.
 # shellcheck shell=bash
 set -euo pipefail
+# shellcheck source=/dev/null
 source .virtax/env
 
+# shellcheck disable=SC2034 # the scripts that source this file use it
 VBACKUP=target/release/vbackup
 IMAGE=docker.io/library/busybox:1.37
 

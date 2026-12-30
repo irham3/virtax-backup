@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Backs up a disk twice while a machine writes to it. Usage: backup.sh REPOSITORY FACTS
 # FACTS gets what restore.sh needs to judge the restored disk.
+# shellcheck source=scripts/lib.sh
 source "$(dirname "$0")/lib.sh"
 repository=$1 facts=$2
 
