@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
+use std::net::Ipv4Addr;
 use std::process::{Command, Stdio};
 use std::thread;
 use std::time::Duration;
@@ -137,7 +138,39 @@ pub struct Network {
     pub outside: Option<Value>,
 }
 
+impl Network {
+    /// Whether virtax refuses the address for a new net. It gives nets the first two addresses of
+    /// a range by itself, and still refuses those and the last one when they are asked for.
+    fn refuses(&self, address: &str) -> bool {
+        let first_and_size = |range: &str| {
+            let (first, length) = range.split_once('/')?;
+            let size = 1_u32.checked_shl(32_u32.checked_sub(length.parse().ok()?)?)?;
+            let first = u32::from(first.parse::<Ipv4Addr>().ok()?) & !(size - 1);
+            Some((first, size))
+        };
+        let range = self.range.as_deref().and_then(first_and_size);
+        let Some(((first, size), address)) = range.zip(address.parse::<Ipv4Addr>().ok()) else {
+            return false;
+        };
+        let place = u32::from(address).wrapping_sub(first);
+        place < 2 || place == size - 1
+    }
+}
+
 impl Machine {
+    /// Leaves the choice to virtax for the addresses that it would refuse.
+    pub fn drop_refused_addresses(&mut self, networks: &[Network]) {
+        for device in &mut self.shape.devices {
+            if let Device::Net {
+                network, address, ..
+            } = device
+                && let Some(network) = networks.iter().find(|it| it.id == *network)
+            {
+                address.take_if(|address| network.refuses(address));
+            }
+        }
+    }
+
     /// The disks by the names of their blocks. The boot disk is the first.
     pub fn disks(&self) -> impl Iterator<Item = &str> {
         self.shape.devices.iter().filter_map(|device| match device {
@@ -396,6 +429,17 @@ pub fn made<S: AsRef<OsStr>>(words: &[S]) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn virtax_refuses_the_ends_of_a_range() {
+        let network: Network =
+            serde_json::from_str(r#"{"id": "net_1", "range": "10.77.0.0/24"}"#).unwrap();
+        for refused in ["10.77.0.0", "10.77.0.1", "10.77.0.255"] {
+            assert!(network.refuses(refused), "{refused}");
+        }
+        assert!(!network.refuses("10.77.0.2"));
+        assert!(!network.refuses("10.77.0.80"));
+    }
 
     #[test]
     fn a_machine_is_made_again_as_it_was() {
