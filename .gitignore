@@ -5,3 +5,4 @@ target/
 /backup/
 /facts
 /records
+/pgbench.log
