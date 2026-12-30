@@ -104,8 +104,23 @@ impl Worker {
         None
     }
 
+    /// Whether nobody wrote to the layer before it was frozen. virtax takes such a layer out of
+    /// the stack, so there may be no map, but its folder says at which place its data ends.
+    fn is_empty(&self, layer: &str) -> bool {
+        let nothing = |record: Vec<u8>| {
+            sealed(&record, b"VXPU")?;
+            Some(number(&record, 8, 8)? == tag(layer) && number(&record, 16, 8)? == BLOCK)
+        };
+        let record = fs::read(self.layers.join(layer).join("frozen")).ok();
+        record.and_then(nothing).unwrap_or(false)
+    }
+
     fn maps(&self, layers: &[String]) -> Option<Vec<Range<u64>>> {
-        let mut wanted: HashSet<&str> = layers.iter().map(String::as_str).collect();
+        let mut wanted: HashSet<&str> = layers
+            .iter()
+            .map(String::as_str)
+            .filter(|layer| !self.is_empty(layer))
+            .collect();
         let mut written = Vec::new();
         for pool in &self.pools {
             let pool = File::open(pool).ok()?;
@@ -331,5 +346,28 @@ mod tests {
             assert_eq!(read_pool(&bytes), None);
         }
         fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn a_layer_that_nobody_wrote_to_needs_no_map() {
+        let layers = std::env::temp_dir().join(format!("vbackup-layers-{}", std::process::id()));
+        fs::create_dir_all(layers.join("lyr_1")).unwrap();
+        let worker = Worker {
+            node: String::new(),
+            layers: layers.clone(),
+            pools: Vec::new(),
+        };
+        let written = |of: &str, end: u64| {
+            let mut record = b"VXPU\x01\0\0\0".to_vec();
+            record.extend(tag(of).to_le_bytes());
+            record.extend(end.to_le_bytes());
+            record.extend(crc32c::crc32c(&record).to_le_bytes());
+            fs::write(layers.join("lyr_1/frozen"), record).unwrap();
+            worker.maps(&["lyr_1".to_owned()])
+        };
+        assert_eq!(written("lyr_1", BLOCK), Some(Vec::new()));
+        assert_eq!(written("lyr_1", 3 * BLOCK), None);
+        assert_eq!(written("lyr_2", BLOCK), None);
+        fs::remove_dir_all(&layers).unwrap();
     }
 }
