@@ -70,8 +70,11 @@ vbackup backup "$repository" --verify | tee second.log
 [ "$(query 'select count(*) from pgbench_history')" -gt "$committed" ] || fail "the transactions stopped"
 [ "$(last_record)" -gt "$written" ] || fail "the records stopped"
 
+
+# The third backup is the timer's own. It keeps one run, so the restore gets this one.
+"$(dirname "$0")/schedule.sh" "$repository" 1
 vbackup list "$repository"
-vbackup prune "$repository" --keep 1
+[ "$(vbackup list "$repository" | grep -c .)" = 1 ] || fail "the service kept other runs"
 vbackup check "$repository"
 [ "$(vx disk list --json | jq '.disks | length')" = 5 ] || fail "the backup left disks behind"
 
