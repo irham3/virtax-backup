@@ -15,9 +15,8 @@ use std::io::ErrorKind;
 use std::ops::Range;
 use std::os::unix::fs::FileExt;
 use std::path::PathBuf;
-use std::process::Command;
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use serde::Deserialize;
 
@@ -30,8 +29,6 @@ const EXTENT: usize = 24;
 const MAP: u8 = 2;
 /// The maps are in the pool a few milliseconds after a copy.
 const TRIES: u32 = 20;
-/// What the storage server logs when a copy finds nothing to freeze.
-const NOT_WRITTEN: &str = "live layer was not written since it was made";
 const PAUSE: Duration = Duration::from_millis(250);
 
 #[derive(Deserialize)]
@@ -96,25 +93,6 @@ impl Worker {
         Some(links)
     }
 
-    /// The top layer of the disk, if a copy made after `since` left it as it was because nobody
-    /// had written to it. Only the storage server's log says so.
-    pub fn not_written(&self, disk: &str, since: SystemTime) -> Option<String> {
-        let since = since.duration_since(UNIX_EPOCH).ok()?.as_secs();
-        for _ in 0..TRIES {
-            let log = Command::new("journalctl")
-                .args(["--unit", "virtax-storage", "--output", "cat", "--quiet"])
-                .arg(format!("--since=@{since}"))
-                .output()
-                .ok()?;
-            let log = String::from_utf8_lossy(&log.stdout);
-            if let Some(top) = log.lines().rev().find_map(|line| top_in(line, disk)) {
-                return Some(top);
-            }
-            thread::sleep(PAUSE);
-        }
-        None
-    }
-
     /// All places that the layers have data for or discarded, in bytes of the disk.
     pub fn written(&self, layers: &[String]) -> Option<Vec<Range<u64>>> {
         for _ in 0..TRIES {
@@ -126,8 +104,23 @@ impl Worker {
         None
     }
 
+    /// Whether nobody wrote to the layer before it was frozen. virtax takes such a layer out of
+    /// the stack, so there may be no map, but its folder says at which place its data ends.
+    fn is_empty(&self, layer: &str) -> bool {
+        let nothing = |record: Vec<u8>| {
+            sealed(&record, b"VXPU")?;
+            Some(number(&record, 8, 8)? == tag(layer) && number(&record, 16, 8)? == BLOCK)
+        };
+        let record = fs::read(self.layers.join(layer).join("frozen")).ok();
+        record.and_then(nothing).unwrap_or(false)
+    }
+
     fn maps(&self, layers: &[String]) -> Option<Vec<Range<u64>>> {
-        let mut wanted: HashSet<&str> = layers.iter().map(String::as_str).collect();
+        let mut wanted: HashSet<&str> = layers
+            .iter()
+            .map(String::as_str)
+            .filter(|layer| !self.is_empty(layer))
+            .collect();
         let mut written = Vec::new();
         for pool in &self.pools {
             let pool = File::open(pool).ok()?;
@@ -176,43 +169,6 @@ pub fn frozen(before: &Links, after: &Links, last: Option<&str>) -> Frozen {
         },
         _ => Frozen::default(),
     }
-}
-
-/// As [`frozen`], for a copy that left the disk's `top` layer as it was.
-pub fn unchanged(links: &Links, top: &str, last: Option<&str>) -> Frozen {
-    let below = links.iter().find(|(_, above)| *above == top);
-    let since = last.and_then(|last| {
-        let mut layers = above(links, last);
-        (layers.pop() == Some(top)).then(|| layers.into_iter().map(str::to_owned).collect())
-    });
-    Frozen {
-        base: below.map(|(below, _)| below.clone()),
-        since,
-    }
-}
-
-/// The top layer that a line of the log names, if the line says that the disk was not written.
-fn top_in(line: &str, disk: &str) -> Option<String> {
-    if !line.contains(NOT_WRITTEN) {
-        return None;
-    }
-    // Colors begin with an escape and end with an m.
-    let plain: String = line
-        .split('\u{1b}')
-        .enumerate()
-        .map(|(at, part)| match part.split_once('m') {
-            Some((_, text)) if at > 0 => text,
-            _ => part,
-        })
-        .collect();
-    let field = |name: &str| {
-        plain
-            .split_whitespace()
-            .find_map(|word| word.strip_prefix(name)?.strip_prefix('='))
-    };
-    (field("volume")? == disk)
-        .then(|| field("live"))?
-        .map(str::to_owned)
 }
 
 /// The layers above `layer`, the lowest first. A layer is above one other at most, so this ends
@@ -338,28 +294,6 @@ mod tests {
     }
 
     #[test]
-    fn a_disk_that_nobody_wrote_to_goes_on_in_its_top_layer() {
-        assert_eq!(
-            unchanged(&links(&[("a", "b")]), "b", Some("a")),
-            found(Some("a"), Some(&[]))
-        );
-        let links = links(&[("a", "b"), ("b", "c")]);
-        // It was written before someone else's copy, and not after.
-        assert_eq!(
-            unchanged(&links, "c", Some("a")),
-            found(Some("b"), Some(&["b"]))
-        );
-        // The disk is not in the stack of its last backup any more.
-        assert_eq!(unchanged(&links, "z", Some("a")), found(None, None));
-
-        let line = "INFO a volume's live layer was not written since it was made: it is not \
-                    frozen \u{1b}[3mvolume\u{1b}[0m\u{1b}[2m=\u{1b}[0mdsk_1 live=lyr_2";
-        assert_eq!(top_in(line, "dsk_1").as_deref(), Some("lyr_2"));
-        assert_eq!(top_in(line, "dsk_2"), None);
-        assert_eq!(top_in("frozen volume=dsk_1 live=lyr_2", "dsk_1"), None);
-    }
-
-    #[test]
     fn a_map_is_read_only_when_it_is_whole() {
         let seal = |mut block: Vec<u8>| {
             block.resize(BLOCK as usize - 4, 0);
@@ -412,5 +346,28 @@ mod tests {
             assert_eq!(read_pool(&bytes), None);
         }
         fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn a_layer_that_nobody_wrote_to_needs_no_map() {
+        let layers = std::env::temp_dir().join(format!("vbackup-layers-{}", std::process::id()));
+        fs::create_dir_all(layers.join("lyr_1")).unwrap();
+        let worker = Worker {
+            node: String::new(),
+            layers: layers.clone(),
+            pools: Vec::new(),
+        };
+        let written = |of: &str, end: u64| {
+            let mut record = b"VXPU\x01\0\0\0".to_vec();
+            record.extend(tag(of).to_le_bytes());
+            record.extend(end.to_le_bytes());
+            record.extend(crc32c::crc32c(&record).to_le_bytes());
+            fs::write(layers.join("lyr_1/frozen"), record).unwrap();
+            worker.maps(&["lyr_1".to_owned()])
+        };
+        assert_eq!(written("lyr_1", BLOCK), Some(Vec::new()));
+        assert_eq!(written("lyr_1", 3 * BLOCK), None);
+        assert_eq!(written("lyr_2", BLOCK), None);
+        fs::remove_dir_all(&layers).unwrap();
     }
 }

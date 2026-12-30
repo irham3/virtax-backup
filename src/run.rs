@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
-use std::time::{Instant, SystemTime};
+use std::time::Instant;
 
 use anyhow::{Context, Result, ensure};
 use jiff::Timestamp;
@@ -41,8 +41,8 @@ impl Run {
 struct Copy {
     saved: SavedDisk,
     id: String,
-    /// The last backup of the disk and the layers written since.
-    changes: Option<(String, Vec<String>)>,
+    /// The last backup of the disk and what was written since, in bytes.
+    changes: Option<(String, Vec<Range<u64>>)>,
 }
 
 /// With `verify` every disk is read as a whole and compared with what was kept.
@@ -68,7 +68,7 @@ pub fn backup(repository: &Repository, tag: &str, verify: bool) -> Result<()> {
         }
     }
     for copy in &copies {
-        store(repository, &name, &helper, worker.as_ref(), copy, verify)?;
+        store(repository, &name, &helper, copy, verify)?;
     }
     helper.remove()?;
 
@@ -104,7 +104,6 @@ fn last_backups(repository: &Repository) -> Result<BTreeMap<String, (String, Sav
 
 fn copy(disk: &str, worker: Option<&Worker>, last: Option<&(String, SavedDisk)>) -> Result<Copy> {
     let before = worker.and_then(Worker::links);
-    let started = SystemTime::now();
     let id = copy_disk(disk)?;
     vx(&["disk", "wait", &id])?;
     let after = worker.and_then(Worker::links);
@@ -117,10 +116,6 @@ fn copy(disk: &str, worker: Option<&Worker>, last: Option<&(String, SavedDisk)>)
     let last = last.filter(|(_, last)| last.disk.size == disk.size);
     let base = last.and_then(|(_, last)| last.layer.as_deref());
     let frozen = match (before, after) {
-        (Some(before), Some(after)) if before == after => worker
-            .and_then(|worker| worker.not_written(&disk.id, started))
-            .map(|top| layers::unchanged(&after, &top, base))
-            .unwrap_or_default(),
         (Some(before), Some(after)) => layers::frozen(&before, &after, base),
         _ => layers::Frozen::default(),
     };
@@ -130,7 +125,10 @@ fn copy(disk: &str, worker: Option<&Worker>, last: Option<&(String, SavedDisk)>)
             layer: frozen.base,
         },
         id,
-        changes: last.map(|(run, _)| run.clone()).zip(frozen.since),
+        // virtax may give a layer up once a newer one is above it, so this does not wait.
+        changes: last
+            .map(|(run, _)| run.clone())
+            .zip(frozen.since.and_then(|layers| worker?.written(&layers))),
     })
 }
 
@@ -138,20 +136,15 @@ fn store(
     repository: &Repository,
     run: &str,
     helper: &Helper,
-    worker: Option<&Worker>,
     copy: &Copy,
     verify: bool,
 ) -> Result<()> {
     let started = Instant::now();
     let disk = &copy.saved.disk;
-    let written = copy.changes.as_ref().and_then(|(run, layers)| {
-        let written = worker?.written(layers)?;
-        Some((run, written))
-    });
-    let (plan, how) = match written {
+    let (plan, how) = match &copy.changes {
         Some((last, written)) => {
             let was = repository.disk(last, &disk.id)?;
-            (Plan::changed(was, written)?, "changes")
+            (Plan::changed(was, written.clone())?, "changes")
         }
         None => (Plan::whole(disk.size)?, "whole"),
     };
