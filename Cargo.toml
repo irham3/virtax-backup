@@ -1,0 +1,17 @@
+[package]
+name = "vbackup"
+version = "0.1.0"
+edition = "2024"
+description = "Encrypted, deduplicated off-cluster backups of virtax disks"
+publish = false
+
+[dependencies]
+anyhow = "1.0.105"
+blake3 = "1.8.9"
+chacha20poly1305 = "0.11.0"
+getrandom = "0.4.4"
+hex = "0.4.3"
+zstd = "0.14.6"
+
+[lints.clippy]
+all = { level = "deny", priority = -1 }
