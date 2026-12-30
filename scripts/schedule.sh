@@ -32,6 +32,8 @@ for _ in $(seq 300); do
   ! ended || break
   sleep 1
 done
+# systemd forgets how the service ended once its timer is stopped.
+result=$(ended && systemctl show vbackup.service --property Result --value) || result="no end"
 sudo systemctl stop vbackup.timer
 sudo journalctl --unit vbackup.service --no-pager --output cat
-ended && [ "$(systemctl show vbackup.service --property Result --value)" = success ]
+[ "$result" = success ]
